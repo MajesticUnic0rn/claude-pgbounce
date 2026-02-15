@@ -1,0 +1,213 @@
+services:
+  # ──────────────────────────────────────────────
+  # PostgreSQL Primary
+  # ──────────────────────────────────────────────
+  pg-primary:
+    build:
+      context: ./primary
+      dockerfile: Dockerfile
+    image: postgres-pgbackrest:16
+    container_name: pg-primary
+    hostname: pg-primary
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      REPL_USER: ${REPL_USER}
+      REPL_PASSWORD: ${REPL_PASSWORD}
+      MONITOR_USER: ${MONITOR_USER}
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD}
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data
+      - pgbackrest-repo:/var/lib/pgbackrest
+      - ./primary/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./primary/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./primary/init:/docker-entrypoint-initdb.d:ro
+      - ./pgbackrest/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
+    command: >
+      postgres
+        -c config_file=/etc/postgresql/postgresql.conf
+        -c hba_file=/etc/postgresql/pg_hba.conf
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - pg-stack
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # PostgreSQL Replica
+  # ──────────────────────────────────────────────
+  pg-replica:
+    build:
+      context: ./primary
+      dockerfile: Dockerfile
+    container_name: pg-replica
+    hostname: pg-replica
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      REPL_USER: ${REPL_USER}
+      REPL_PASSWORD: ${REPL_PASSWORD}
+      PRIMARY_HOST: pg-primary
+      PRIMARY_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg-replica-data:/var/lib/postgresql/data
+      - ./replica/entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: /entrypoint.sh
+    ports:
+      - "5433:5432"
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - pg-stack
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # PgBouncer
+  # ──────────────────────────────────────────────
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    container_name: pgbouncer
+    hostname: pgbouncer
+    volumes:
+      - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    ports:
+      - "6432:6432"
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pg-stack
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # pgBackRest (ad-hoc backup/restore runner)
+  # ──────────────────────────────────────────────
+  pgbackrest:
+    build:
+      context: ./primary
+      dockerfile: Dockerfile
+    container_name: pgbackrest
+    hostname: pgbackrest
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data:ro
+      - pgbackrest-repo:/var/lib/pgbackrest
+      - ./pgbackrest/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
+    entrypoint: ["tail", "-f", "/dev/null"]
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    networks:
+      - pg-stack
+    restart: unless-stopped
+    profiles:
+      - tools
+
+  # ──────────────────────────────────────────────
+  # Postgres Exporter
+  # ──────────────────────────────────────────────
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.16.0
+    container_name: postgres-exporter
+    hostname: postgres-exporter
+    environment:
+      DATA_SOURCE_URI: "pg-primary:5432/${POSTGRES_DB}?sslmode=disable"
+      DATA_SOURCE_USER: ${MONITOR_USER}
+      DATA_SOURCE_PASS: ${MONITOR_PASSWORD}
+    ports:
+      - "9187:9187"
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9187/metrics || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pg-stack
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # Prometheus
+  # ──────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: prometheus
+    hostname: prometheus
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      postgres-exporter:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9090/-/healthy || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pg-stack
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # Grafana
+  # ──────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: grafana
+    hostname: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/provisioning/dashboards/postgresql-overview.json:/var/lib/grafana/dashboards/postgresql-overview.json:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pg-stack
+    restart: unless-stopped
+
+networks:
+  pg-stack:
+    driver: bridge
+
+volumes:
+  pg-primary-data:
+  pg-replica-data:
+  pgbackrest-repo:
+  prometheus-data:
+  grafana-data:

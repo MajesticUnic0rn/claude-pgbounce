@@ -1,0 +1,5 @@
+# Do not commit secrets in production -- this is a dev setup
+# .env
+
+# Docker volumes (managed by Docker)
+data/
