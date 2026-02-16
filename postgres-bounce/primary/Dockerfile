@@ -6,5 +6,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Create pgBackRest directories
-RUN mkdir -p /etc/pgbackrest /var/lib/pgbackrest /var/log/pgbackrest \
-    && chown -R postgres:postgres /var/lib/pgbackrest /var/log/pgbackrest
+RUN mkdir -p /etc/pgbackrest /var/lib/pgbackrest /var/log/pgbackrest /tmp/pgbackrest \
+    && chown -R postgres:postgres /var/lib/pgbackrest /var/log/pgbackrest /tmp/pgbackrest
